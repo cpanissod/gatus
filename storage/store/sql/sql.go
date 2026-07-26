@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -709,14 +708,6 @@ func compressResponseBody(body []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// decompressResponseBody decompresses a response body persisted in the response BYTEA column
-func decompressResponseBody(compressed []byte) ([]byte, error) {
-	if len(compressed) == 0 {
-		return nil, nil
-	}
-	return io.ReadAll(brotli.NewReader(bytes.NewReader(compressed)))
-}
-
 func (s *Store) insertConditionResults(tx *sql.Tx, endpointResultID int64, conditionResults []*endpoint.ConditionResult) error {
 	var err error
 	for _, cr := range conditionResults {
@@ -859,14 +850,9 @@ func (s *Store) getEndpointEventsByEndpointID(tx *sql.Tx, endpointID int64, page
 }
 
 func (s *Store) getEndpointResultsByEndpointID(tx *sql.Tx, endpointID int64, page, pageSize int) (results []*endpoint.Result, err error) {
-	// The response column only exists on the postgres schema (see insertEndpointResultWithSuiteID)
-	columns := "endpoint_result_id, success, errors, connected, status, dns_rcode, certificate_expiration, domain_expiration, hostname, ip, duration, timestamp"
-	if s.driver == "postgres" {
-		columns += ", response"
-	}
 	rows, err := tx.Query(
 		`
-			SELECT `+columns+`
+			SELECT endpoint_result_id, success, errors, connected, status, dns_rcode, certificate_expiration, domain_expiration, hostname, ip, duration, timestamp
 			FROM endpoint_results
 			WHERE endpoint_id = $1
 			ORDER BY endpoint_result_id DESC -- Normally, we'd sort by timestamp, but sorting by endpoint_result_id is faster
@@ -884,24 +870,13 @@ func (s *Store) getEndpointResultsByEndpointID(tx *sql.Tx, endpointID int64, pag
 		result := &endpoint.Result{}
 		var id int64
 		var joinedErrors string
-		var compressedResponse []byte
-		scanArgs := []any{&id, &result.Success, &joinedErrors, &result.Connected, &result.HTTPStatus, &result.DNSRCode, &result.CertificateExpiration, &result.DomainExpiration, &result.Hostname, &result.IP, &result.Duration, &result.Timestamp}
-		if s.driver == "postgres" {
-			scanArgs = append(scanArgs, &compressedResponse)
-		}
-		err = rows.Scan(scanArgs...)
+		err = rows.Scan(&id, &result.Success, &joinedErrors, &result.Connected, &result.HTTPStatus, &result.DNSRCode, &result.CertificateExpiration, &result.DomainExpiration, &result.Hostname, &result.IP, &result.Duration, &result.Timestamp)
 		if err != nil {
 			logr.Errorf("[sql.getEndpointResultsByEndpointID] Silently failed to retrieve endpoint result for endpointID=%d: %s", endpointID, err.Error())
 			err = nil
 		}
 		if len(joinedErrors) != 0 {
 			result.Errors = strings.Split(joinedErrors, arraySeparator)
-		}
-		if len(compressedResponse) != 0 {
-			if result.Body, err = decompressResponseBody(compressedResponse); err != nil {
-				logr.Errorf("[sql.getEndpointResultsByEndpointID] Failed to decompress response body for endpointID=%d: %s", endpointID, err.Error())
-				err = nil
-			}
 		}
 		// This is faster than using a subselect
 		results = append([]*endpoint.Result{result}, results...)
